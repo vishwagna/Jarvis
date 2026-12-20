@@ -1,0 +1,8 @@
+# Phase 1 -- text-only conversational engine
+openai>=1.40,<3
+python-dotenv>=1.0
+
+# Phase 5 -- local voice input (macOS `say` is built in)
+sounddevice>=0.5
+numpy>=1.26
+faster-whisper>=1.1
