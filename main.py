@@ -12,10 +12,11 @@ desktop front-end can later reuse the exact same Orchestrator.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import logging
 import sys
 
-from config import SCRIPTS_DIR, ConfigError, load_settings
+from config import SCRIPTS_DIR, ConfigError, load_settings, load_voice_settings
 from core.context import ConversationContext
 from core.orchestrator import Orchestrator
 from core.prompts import build_system_prompt
@@ -44,6 +45,7 @@ HELP = """Commands:
   /reasoning <lvl> set thinking: default | off | minimal | low | medium | high
   /voice           show voice mode (on or off)
   /voice on|off    enable or disable spoken replies and Enter-to-talk
+  /wake on         listen for "Hey Jarvis" and 5s follow-ups (Ctrl-C to stop)
   /reset           clear this conversation (long-term memory is kept)
   /memories        list what JARVIS remembers about you
   /remember <text> save a fact now
@@ -66,6 +68,9 @@ def cli_approver(name: str, args: dict, note: str) -> bool:
 
 def show_tool_call(call, output: dict) -> None:
     status = "ok" if output.get("ok") else f"failed: {output.get('error')}"
+    if call.name == "close_app" and output.get("ok"):
+        status = output["result"]["status"]
+        log.info("Quit status: %s", status)
     print(f"  [tool] {call.name} -> {status}")
 
 
@@ -82,6 +87,8 @@ def build_app() -> tuple[Orchestrator, str]:
         max_tokens=settings.max_tokens,
         timeout_seconds=settings.timeout_seconds,
         max_retries=settings.max_retries,
+        voice_timeout_seconds=settings.voice_timeout_seconds,
+        voice_max_retries=settings.voice_max_retries,
         app_title=settings.assistant_name,
         reasoning=settings.reasoning,
     )
@@ -195,9 +202,10 @@ def handle_command(line: str, jarvis: Orchestrator) -> bool:
     return True
 
 
-def main() -> int:
+def main(*, start_awake: bool | None = None) -> int:
     try:
         jarvis, name = build_app()
+        speech = load_voice_settings()
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
@@ -209,30 +217,85 @@ def main() -> int:
         print(f"(learned {recovered} fact(s) from your last session)")
 
     print(f"{name} online ({jarvis.llm.model}, reasoning={jarvis.llm.reasoning}). "
-          "Type /help for commands. Press Enter to talk; type a message to chat.\n")
+          "Type /help for commands in keyboard mode.")
 
     voice_enabled = True
-    voice_input = VoiceInput()
+    voice_input = VoiceInput(settings=speech)
+    apps = set()
+    follow_up = False
+
+    def approve(tool_name, args, note):
+        if not typed and tool_name == "close_app":
+            return voice_input.confirm_quit(args["name"])
+        return cli_approver(tool_name, args, note)
+
+    if jarvis.tools:
+        jarvis.tools.policy.approver = approve
+        for tool in jarvis.tools.tools():
+            if tool.name in {"open_app", "close_app"} and tool.name not in jarvis.tools.policy.disabled:
+                apps.update(tool.parameters["properties"]["name"]["enum"])
+    voice_input.app_names = sorted(apps)
+    waking = sys.stdin.isatty() if start_awake is None else start_awake
+    wake_notice = ("Wake mode on. Say ‘Hey Jarvis’ to begin. For 5 seconds after each reply, "
+                   "speech can be sent to the model without a wake word. Ctrl-C returns to typing.")
+    if speech.interrupt:
+        wake_notice += " Say ‘Jarvis, stop’ during a reply to interrupt."
+    if waking:
+        print(wake_notice)
 
     while True:
-        try:
-            line = input("You (Enter to talk): ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        if not line:
-            if voice_enabled:
+        typed = False
+        if waking:
+            try:
+                line = voice_input.wait_for_wake(follow_up=follow_up)
+                follow_up = False
+                if line.casefold().strip(" .!?") == "stop listening":
+                    waking = False
+                    print("Wake mode off.")
+                    continue
+            except (KeyboardInterrupt, VoiceError) as exc:
+                waking = follow_up = False
+                print(f"\n[voice] {exc}" if isinstance(exc, VoiceError) else "")
+                print("Wake mode off.")
+                continue
+        else:
+            try:
+                line = input("You (Enter to talk): " if voice_enabled else "You: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            typed = bool(line)
+            if not typed and voice_enabled:
                 try:
                     line = voice_input.listen()
                 except VoiceError as exc:
                     print(f"[voice] {exc}")
                     continue
-                if not line:
-                    continue
-            else:
+            if not line:
                 continue
-        if line.startswith("/"):
+        if not typed and apps:
+            try:
+                line = voice_input.clarify_app(line, sorted(apps))
+            except KeyboardInterrupt:
+                waking = False
+                print("\nCancelled. Wake mode off.")
+                continue
+            except VoiceError as exc:
+                print(f"[voice] {exc}")
+                continue
+            if not line:
+                continue
+        if typed and line.startswith("/"):
             cmd, _, arg = line.partition(" ")
+            if cmd.lower() == "/wake":
+                if arg.strip().lower() != "on":
+                    print("Wake mode off. Type /wake on to start, Ctrl-C to stop.")
+                elif not voice_enabled:
+                    print("Enable voice with /voice on first.")
+                else:
+                    print(wake_notice)
+                    waking = True
+                continue
             if cmd.lower() == "/voice":
                 arg = arg.strip().lower()
                 if arg in {"on", "off"}:
@@ -248,8 +311,14 @@ def main() -> int:
             continue
 
         try:
-            reply = jarvis.respond(line)
+            with nullcontext() if typed else jarvis.llm.voice_turn():
+                reply = jarvis.respond(line)
+        except VoiceError as exc:
+            print(f"[voice] {exc}")
+            waking = False
+            continue
         except KeyboardInterrupt:
+            waking = False
             print("\n(interrupted)")
             continue
         except Exception:  # last-resort guard: log it, keep the session alive
@@ -261,7 +330,11 @@ def main() -> int:
         print(f"\n{prefix}: {reply.text}\n")
         if voice_enabled and reply.text:
             try:
-                speak(reply.text)
+                speak(reply.text, settings=speech, listener=voice_input if waking else None)
+                follow_up = waking and reply.ok
+            except KeyboardInterrupt:
+                waking = False
+                print("\nVoice interrupted. Wake mode off.")
             except VoiceError as exc:
                 print(f"[voice] {exc}")
 
@@ -281,4 +354,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(start_awake=False if "--text" in sys.argv[1:] else None))

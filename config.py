@@ -82,6 +82,24 @@ def _resolve_path(raw: str) -> Path:
 
 
 @dataclass(frozen=True)
+class VoiceSettings:
+    name: str = "Daniel"
+    rate: int = 175
+    language: str = "en"
+    interrupt: bool = True
+
+
+def load_voice_settings() -> VoiceSettings:
+    """Read after load_settings has loaded the project's .env."""
+    return VoiceSettings(
+        name=_get_str("VOICE_NAME", "Daniel"),
+        rate=_get_number("VOICE_RATE", "175", int, minimum=90, maximum=350),
+        language=_get_str("VOICE_LANGUAGE", "en").lower(),
+        interrupt=_get_bool("VOICE_INTERRUPT", True),
+    )
+
+
+@dataclass(frozen=True)
 class Settings:
     # Provider
     openrouter_api_key: str
@@ -93,6 +111,8 @@ class Settings:
     max_tokens: int
     timeout_seconds: float
     max_retries: int
+    voice_timeout_seconds: float
+    voice_max_retries: int
     reasoning: str          # default | off | minimal | low | medium | high
 
     # Conversation window
@@ -145,6 +165,8 @@ def load_settings(env_file: Path | None = None) -> Settings:
             f"LLM_REASONING={reasoning!r} must be one of {', '.join(REASONING_LEVELS)}"
         )
 
+    timeout = _get_number("LLM_TIMEOUT_SECONDS", "60", float, minimum=1)
+    retries = _get_number("LLM_MAX_RETRIES", "3", int, minimum=0, maximum=10)
     return Settings(
         openrouter_api_key=_get_str("OPENROUTER_API_KEY", required=True),
         openrouter_model=_get_str(
@@ -155,8 +177,10 @@ def load_settings(env_file: Path | None = None) -> Settings:
         ),
         temperature=_get_number("LLM_TEMPERATURE", "0.6", float, minimum=0.0, maximum=2.0),
         max_tokens=_get_number("LLM_MAX_TOKENS", "2048", int, minimum=1),
-        timeout_seconds=_get_number("LLM_TIMEOUT_SECONDS", "60", float, minimum=1),
-        max_retries=_get_number("LLM_MAX_RETRIES", "3", int, minimum=0, maximum=10),
+        timeout_seconds=timeout,
+        max_retries=retries,
+        voice_timeout_seconds=_get_number("VOICE_TIMEOUT_SECONDS", str(timeout), float, minimum=1),
+        voice_max_retries=_get_number("VOICE_MAX_RETRIES", str(retries), int, minimum=0, maximum=10),
         reasoning=reasoning,
         max_history_messages=_get_number("MAX_HISTORY_MESSAGES", "20", int, minimum=2),
         max_history_chars=_get_number("MAX_HISTORY_CHARS", "24000", int, minimum=1000),

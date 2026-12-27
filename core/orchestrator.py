@@ -11,8 +11,8 @@ Pipeline per message (Phase 3):
       -> commit (user, final reply) to context -> persist to memory
 
 Design decisions:
-  * The LLM chooses tools; no if/else on the user's words. Adding a capability
-    = registering a tool, not editing this file.
+  * Exact app commands can run locally through the same permission gate.
+    Other requests use model-selected tools.
   * Bounded loop (``max_tool_steps``). After the limit, one last call with
     tool_choice="none" forces a plain-text answer instead of looping forever.
   * Only the user message and the FINAL reply enter conversation history.
@@ -30,6 +30,7 @@ Memory is optional and fail-soft: a DB problem is logged and chat continues.
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from dataclasses import dataclass, field
@@ -144,7 +145,11 @@ class Orchestrator:
         log.debug("User: %s", user_text)
 
         try:
-            result, tools_used = self._run_tool_loop(messages)
+            local = self._local_app(user_text)
+            if local is not None:
+                result, tools_used = local
+            else:
+                result, tools_used = self._run_tool_loop(messages)
         except LLMError as exc:
             self.stats.failures += 1
             # Not committed -> history stays consistent. Note: tools that already
@@ -165,6 +170,55 @@ class Orchestrator:
                      tools_used=tools_used)
 
     # ------------------------------------------------------------ tool loop ----
+    def _local_app(self, text: str) -> tuple[LLMResponse, list[str]] | None:
+        """Exact app requests still use registry validation and permission checks."""
+        if not self.tools:
+            return None
+        command = text.casefold().rstrip(".!?")
+        verb, _, target = command.partition(" ")
+        action = {"close": "close_app", "quit": "close_app",
+                  "open": "open_app", "launch": "open_app"}.get(verb)
+        if not action:
+            return None
+        target = target.removeprefix("the ").removesuffix(" app")
+        for tool in self.tools.tools():
+            if tool.name != action:
+                continue
+            for name in tool.parameters["properties"]["name"]["enum"]:
+                if name.casefold() != target:
+                    continue
+                self.tools.begin_turn()
+                call = ToolCall("local-app", action, json.dumps({"name": name}))
+                output = self.tools.execute(call)
+                self.stats.tool_calls += 1
+                if self.on_tool_call:
+                    self.on_tool_call(call, output)
+                if action == "close_app":
+                    return self._quit_reply([output]), [action]
+                message = f"Opened {name}." if output["ok"] else f"I couldn't open {name}."
+                return LLMResponse(message, "local", "local"), [action]
+        return None
+
+    @staticmethod
+    def _quit_reply(outputs: list[dict]) -> LLMResponse:
+        """Never let model wording turn a missing app or pending quit into success."""
+        messages = []
+        for output in outputs:
+            if not output["ok"]:
+                if output["error"].startswith("Permission denied"):
+                    messages.append("I didn't quit the app. Permission wasn't granted.")
+                else:
+                    messages.append("I couldn't verify whether the app quit.")
+                continue
+            result = output["result"]
+            name = result["app"]
+            messages.append({
+                "absent": f"I couldn't find {name} running. I didn't send a quit request.",
+                "requested": f"{name} is still running after my quit request. Check for a save prompt.",
+                "closed": f"{name} has closed.",
+            }.get(result["status"], f"I couldn't verify whether {name} quit."))
+        return LLMResponse(content=" ".join(messages), model="local", provider="local")
+
     def _tool_schemas(self) -> list[dict] | None:
         if not self.tools or self.llm.model in self._no_tool_models:
             return None
@@ -202,10 +256,13 @@ class Orchestrator:
 
             log.info("Step %d: model requested %s", step, [c.name for c in result.tool_calls])
             working.append(result.assistant_message())
+            quit_outputs = []
             for call in result.tool_calls:
                 output = self.tools.execute(call)
                 self.stats.tool_calls += 1
                 tools_used.append(call.name)
+                if call.name == "close_app":
+                    quit_outputs.append(output)
                 if self.on_tool_call:
                     self.on_tool_call(call, output)
                 working.append({
@@ -213,6 +270,9 @@ class Orchestrator:
                     "tool_call_id": call.id,
                     "content": ToolRegistry.to_message_content(output),
                 })
+
+            if quit_outputs:
+                return self._quit_reply(quit_outputs), tools_used
 
         # Step budget exhausted: force a text answer from what was gathered.
         log.warning("Tool step limit (%d) reached; forcing a final answer", self.max_tool_steps)
@@ -242,7 +302,7 @@ class Orchestrator:
             return ("The free model is rate-limited right now. Wait a minute, "
                     "or switch models with /model <id>.")
         if isinstance(exc, LLMConnectionError):
-            return "I can't reach the model provider. Check your internet connection."
+            return "The model didn't respond in time or couldn't be reached. Check any actions before trying again."
         if isinstance(exc, LLMRequestError):
             return f"The provider rejected the request ({exc}). Is the model id correct?"
         return f"Something went wrong talking to the model: {exc}"

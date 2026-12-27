@@ -1,4 +1,4 @@
-"""macOS tools: open approved apps (optionally on a file or folder), report system status.
+"""macOS tools: open or quit approved apps (optionally on a file or folder), report system status.
 
 There is deliberately NO generic "run a command" or "run AppleScript" tool.
 Each tool runs one fixed program, and commands are passed as argument LISTS
@@ -12,6 +12,7 @@ import platform
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 from security.permissions import Risk
@@ -34,6 +35,61 @@ def _run(args: list[str], timeout: float = 10) -> subprocess.CompletedProcess:
                               stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired as exc:
         raise ValueError(f"{os.path.basename(args[0])} took longer than {timeout:g}s") from exc
+
+
+# Use the running instance only. A normal quit allows unsaved-work prompts.
+_QUIT_APP = """
+ObjC.import('AppKit')
+function run(argv) {
+    const apps = $.NSWorkspace.sharedWorkspace.runningApplications
+    if (!Number(apps.count)) return 'unavailable'
+    const matches = []
+    for (let i = 0; i < apps.count; i++) {
+        const app = apps.objectAtIndex(i)
+        // JXA can bridge NSApplicationActivationPolicyRegular as the string "0".
+        if (Number(app.activationPolicy) === 0 && ObjC.unwrap(app.localizedName) === argv[0])
+            matches.push(app)
+    }
+    if (!matches.length) return 'absent'
+    if (matches.length !== 1) return 'ambiguous'
+    const app = matches[0]
+    const pid = Number(app.processIdentifier)
+    if (!(pid > 1)) return 'unavailable'
+    if (argv[1] !== 'quit') return 'running:' + pid
+    if (!app.terminate) return 'refused'
+    return 'requested:' + pid
+}
+"""
+
+
+def _app_status(name: str, action: str) -> str:
+    done = _run(["/usr/bin/osascript", "-l", "JavaScript", "-e", _QUIT_APP, name, action])
+    if done.returncode:
+        raise ValueError(f"macOS couldn't check {name}")
+    return done.stdout.strip()
+
+
+def _quit_status(name: str) -> str:
+    result = _app_status(name, "quit")
+    if result == "absent":
+        return result
+    status, _, raw_pid = result.partition(":")
+    if status != "requested" or not raw_pid.isdecimal() or int(raw_pid) <= 1:
+        raise ValueError(f"Could not safely quit {name} ({status}).")
+    # A normal quit is asynchronous. Signal 0 checks existence without sending a signal.
+    pid = int(raw_pid)
+    for _ in range(20):
+        time.sleep(0.1)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            # A fresh workspace lookup also catches an immediate relaunch.
+            if _app_status(name, "check") == "absent":
+                return "closed"
+            return "unverified"
+        except PermissionError:
+            return "unverified"
+    return "requested"
 
 
 def parse_battery(text: str) -> dict:
@@ -79,6 +135,13 @@ def macos_tools(allowed_apps: tuple[str, ...],
             raise ValueError(done.stderr.strip() or f"could not open {name}")
         return {"opened": name}
 
+    closable = [name for name in allowed_apps if name.casefold() != "finder"]
+
+    def close_app(name: str) -> dict:
+        if name not in closable:
+            raise ValueError(f"Cannot quit {name}")
+        return {"app": name, "status": _quit_status(name)}
+
     def open_in_app(path: str, app: str) -> dict:
         if app not in allowed_apps:
             raise ValueError(f"{app!r} is not in ALLOWED_APPS")
@@ -118,6 +181,22 @@ def macos_tools(allowed_apps: tuple[str, ...],
             },
             func=open_app,
             risk=Risk.SAFE,          # the allowlist is the approval
+            side_effects=True,
+        ))
+    if closable:
+        tools.append(Tool(
+            name="close_app",
+            description=("Request a normal quit of one running app. Only use on explicit "
+                         "request. Status requested means exit is pending, absent means "
+                         "already stopped, closed means exit verified."),
+            parameters={
+                "type": "object",
+                "properties": {"name": {"type": "string", "enum": closable}},
+                "required": ["name"],
+            },
+            func=close_app,
+            risk=Risk.CONFIRM,
+            approval_note="Quit the whole app, including all its windows.",
             side_effects=True,
         ))
     if allowed_apps and allowed_dirs:

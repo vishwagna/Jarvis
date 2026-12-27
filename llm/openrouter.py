@@ -3,7 +3,7 @@
 OpenRouter speaks the OpenAI Chat Completions protocol, so we reuse the
 official ``openai`` SDK and just point ``base_url`` at OpenRouter.
 
-Retries: the SDK already retries connection errors, 408/409/429 and 5xx with
+Typed requests: the SDK retries connection errors, 408/409/429 and 5xx with
 exponential backoff and honours ``Retry-After``. We configure that rather than
 writing a second retry loop on top (two nested loops multiply wait times and
 hide what happened). Our job here is to TRANSLATE outcomes into the neutral
@@ -14,7 +14,10 @@ OpenRouter occasionally return 200 with no choices or empty content.
 from __future__ import annotations
 
 import logging
+import signal
+import threading
 import time
+from contextlib import contextmanager
 
 import openai
 from openai import OpenAI
@@ -38,6 +41,26 @@ from llm.base import (
 log = logging.getLogger(__name__)
 
 
+@contextmanager
+def _deadline(seconds: float):
+    """Bound even a trickling HTTP body in the macOS CLI, without orphan requests."""
+    if (not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread()
+            or signal.getitimer(signal.ITIMER_REAL)[0]):
+        yield  # SDK socket timeout still applies outside the standalone CLI.
+        return
+
+    def expired(signum, frame):
+        raise LLMConnectionError("Model response timed out")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 class OpenRouterClient(LLMClient):
     provider_name = "openrouter"
 
@@ -51,9 +74,14 @@ class OpenRouterClient(LLMClient):
         max_tokens: int = 1024,
         timeout_seconds: float = 60.0,
         max_retries: int = 3,
+        voice_timeout_seconds: float | None = None,
+        voice_max_retries: int | None = None,
         app_title: str = "JARVIS",
         reasoning: str = "default",
     ) -> None:
+        self._voice = False
+        self._voice_timeout = timeout_seconds if voice_timeout_seconds is None else voice_timeout_seconds
+        self._voice_retries = max_retries if voice_max_retries is None else voice_max_retries
         self._model = model
         self._temperature = temperature
         self._max_tokens = max_tokens
@@ -105,6 +133,37 @@ class OpenRouterClient(LLMClient):
         return {"reasoning": {"effort": level, "exclude": True}}
 
     # ------------------------------------------------------------- chat ----
+    @contextmanager
+    def voice_turn(self):
+        self._voice = True
+        try:
+            yield
+        finally:
+            self._voice = False
+
+    def _complete(self, **kwargs) -> LLMResponse:
+        started = time.perf_counter()
+
+        def request(client):
+            completion = client.chat.completions.create(**kwargs)
+            return self._parse(completion, (time.perf_counter() - started) * 1000)
+
+        if not self._voice:
+            return request(self._client)
+        # Retry only this HTTP request, never the surrounding tool loop.
+        client = self._client.with_options(timeout=self._voice_timeout, max_retries=0)
+        for attempt in range(self._voice_retries + 1):
+            try:
+                with _deadline(self._voice_timeout):
+                    return request(client)
+            except (openai.APIConnectionError, openai.InternalServerError,
+                    LLMConnectionError, LLMBadResponseError):
+                if attempt == self._voice_retries:
+                    raise
+                print(f"[voice] Model unavailable or slow. Retry {attempt + 1}/{self._voice_retries}...",
+                      flush=True)
+                time.sleep(0.5)
+
     def chat(
         self,
         messages: list[Message],
@@ -116,7 +175,6 @@ class OpenRouterClient(LLMClient):
         tool_choice: str | None = None,
     ) -> LLMResponse:
         level = self._reasoning if reasoning is None else reasoning
-        started = time.perf_counter()
         log.debug("Request to %s with %d messages, %d tools",
                   self._model, len(messages), len(tools or []))
         kwargs = {}
@@ -124,7 +182,7 @@ class OpenRouterClient(LLMClient):
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice or "auto"
         try:
-            completion = self._client.chat.completions.create(
+            response = self._complete(
                 model=self._model,
                 messages=messages,
                 temperature=self._temperature if temperature is None else temperature,
@@ -136,12 +194,10 @@ class OpenRouterClient(LLMClient):
         except openai.APIError as exc:
             raise self._translate(exc) from exc
 
-        latency_ms = (time.perf_counter() - started) * 1000
-        response = self._parse(completion, latency_ms)
         log.info(
             "LLM ok provider=%s model=%s latency=%.0fms tokens=%d/%d "
             "(reasoning %d) effort=%s finish=%s tool_calls=%s",
-            self.provider_name, response.model, latency_ms,
+            self.provider_name, response.model, response.latency_ms,
             response.usage.prompt_tokens, response.usage.completion_tokens,
             response.usage.reasoning_tokens, level, response.finish_reason,
             [c.name for c in response.tool_calls] or "-",
